@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ from swu_notice.analyzer import analysis
 from swu_notice.cli import active_sources, main, prune_dead_links, repair_titles
 from swu_notice.config import Settings
 from swu_notice.fetcher import (
-    USER_AGENT, FetchError, Fetcher, canonical_url, extract_detail_title, is_missing_response,
+    USER_AGENT, FetchError, Fetcher, _publication_date, _section_urls, canonical_url, extract_detail_title, is_missing_response,
     is_noise_title, is_truncated_title, parse_atom, parse_feed, parse_rss, parse_vsb_list,
     parse_wemprss_json, prefer_full_title, public_campus_url,
 )
@@ -71,6 +72,92 @@ class FetcherTests(unittest.TestCase):
                 [notice] = parse_vsb_list(BeautifulSoup(html, "html.parser"), source["url"], source.get("selectors"))
                 self.assertEqual((title, published_at), (notice["title"], notice["published_at"]))
                 self.assertEqual(httpx.URL(source["url"]).host, httpx.URL(notice["url"]).host)
+
+    def test_list_publication_ignores_title_preview_and_neighbor_dates(self):
+        html = """
+        <li><a href="../info/1057/5418.htm">
+            <div class="con_bmgk_nero_lb_date"><em>12/16</em><span>2026</span></div>
+            <div><h3>因公出访公示</h3><p>停留时间：2027.01.24-01.27</p></div>
+        </a></li>
+        <li><a href="../info/1057/2.htm"><h3>2025-03-04 会议</h3><p>截止日期：2025.02.20</p></a></li>
+        <li><a href="../info/1057/3.htm">招募通知</a><span>[2025-01-02]</span></li>
+        <div><a href="../info/1057/4.htm">甲通知</a><time>2025-04-01</time>
+             <a href="../info/1057/5.htm">乙通知</a><time>2025-04-02</time></div>
+        """
+        records = parse_vsb_list(BeautifulSoup(html, "html.parser"), SOURCES["college-pharmacy"]["url"])
+        self.assertEqual(["2026-12-16", None, "2025-01-02", None, None],
+                         [record["published_at"] for record in records])
+
+    def test_list_uses_own_link_date_and_split_sibling_date(self):
+        html = """
+        <div><a href="info/1/1.htm">旧通知<div class="time">2024-05-14</div></a>
+             <a href="info/1/2.htm">新通知<div class="time">2025-12-21</div></a></div>
+        <li><div class="timeer"><div>24</div><div>2025.12</div></div>
+            <div><div><a href="info/1/3.htm">公示通知</a></div></div></li>
+        <li><span>12.23/2025</span><a href="info/1/4.htm">项目公示</a></li>
+        """
+        records = parse_vsb_list(BeautifulSoup(html, "html.parser"), SOURCES["college-agronomy"]["url"])
+        self.assertEqual(["2024-05-14", "2025-12-21", "2025-12-24", "2025-12-23"],
+                         [record["published_at"] for record in records])
+
+    def test_image_only_notice_section_respects_existing_sections_and_origin(self):
+        home = """
+        <a href="index/sylm/tzgg.htm"><img src="more.jpg"></a>
+        <a href="https://outside.example/tzgg.htm">更多</a>
+        <a href="xsdt.htm">学术动态</a><a href="other.htm">更多</a>
+        """
+        visited = []
+
+        def handler(request):
+            visited.append(request.url.path)
+            return httpx.Response(200, text=home if request.url.path == "/" else "<ul></ul>")
+
+        [result] = MockFetcher(handler).fetch_all([SOURCES["college-xwcm"]])
+        self.assertIsNone(result.error)
+        self.assertEqual(["/", "/xsdt.htm", "/index/sylm/tzgg.htm"], visited)
+
+    def test_extra_notice_columns_do_not_expand_unrelated_topics(self):
+        columns = "".join(f'<a href="{i}/tzgg.htm">通知公告</a>' for i in range(7))
+        html = columns + '<a href="unrelated.htm">学术动态</a>'
+        base = "https://csfzswz.swu.edu.cn/"
+        self.assertEqual([base + f"{i}/tzgg.htm" for i in range(7)],
+                         _section_urls(BeautifulSoup(html, "html.parser"), base))
+
+    def test_publication_date_keeps_same_day_timestamp(self):
+        with patch("swu_notice.fetcher.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 24, 23, 59)
+            stamp = "2026-12-24T12:00:00+08:00"
+            self.assertEqual(stamp, _publication_date(stamp))
+            self.assertIsNone(_publication_date("2026-12-25T00:00:00+08:00"))
+
+    def test_explicit_detail_date_overrides_list_but_body_and_future_dates_do_not(self):
+        for marker, expected in (
+            ("发布时间：2025-12-16 14:43:58", "2025-12-16"),
+            ("发布日期：<span>2025年12月16日</span>", "2025-12-16"),
+            ('<div class="article-datas"><span>2025-12-16</span>来源：学院</div>', "2025-12-16"),
+            ("发布时间2025-12-16", "2025-12-16"),
+            ("日期：2025年12月16日", "2025-12-16"),
+            ("发布者：  时间：2025-12-16 浏览：", "2025-12-16"),
+            ('<span class="con_doc_cen_title_info"><link><span>2025年12月16日</span></span>', "2025-12-16"),
+            ('<time datetime="2025-12-16">活动日</time>', "2025-12-15"),
+            ("发布时间：2999-01-24", "2025-12-15"),
+            ("发布时间：2025-02-30", "2025-12-15"),
+            ("", "2025-12-15"),
+        ):
+            with self.subTest(marker=marker):
+                html = f'<p>{marker}</p><div id="vsb_content">附件发布时间：2024-12-16</div>'
+                fetcher = MockFetcher(lambda req: httpx.Response(200, text=html))
+                item = {"url": "https://pharmacy.swu.edu.cn/info/1057/1.htm",
+                        "title": "出访信息公示", "published_at": "2025-12-15"}
+                self.assertEqual(expected, fetcher._detail(item, SOURCES["college-pharmacy"], {})["published_at"])
+
+    def test_future_publication_date_does_not_discard_notice(self):
+        html = '<li><a href="info/1/2.htm">活动通知</a><time>2999-01-24</time></li>'
+        [notice] = parse_vsb_list(BeautifulSoup(html, "html.parser"), SOURCES["swu-xsc"]["url"])
+        self.assertIsNone(notice["published_at"])
+        rss = b'<rss><channel><item><title>News</title><link>https://example.org/post</link><pubDate>2999-01-24</pubDate></item></channel></rss>'
+        [news] = parse_rss(rss, "https://feed.example.org/")
+        self.assertIsNone(news["published_at"])
 
     def test_atrust_and_auto_routing_preserve_safe_campus_link(self):
         source = SOURCES["swu-main"]

@@ -8,11 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 
 import httpx
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 from soupsieve import SelectorSyntaxError
 
 from .session_store import cookie_jar, cookie_rows
@@ -31,9 +32,15 @@ DETAIL_BODY_SELECTORS = '.v_news_content, #vsb_content, [id^="vsb_content_"], .a
 CAMPUS_HOSTS = {"ywtb.swu.edu.cn", "ehall.swu.edu.cn", "uaaap.swu.edu.cn"}
 CAMPUS_TEXT = re.compile(r"发布范围\s*[:：]\s*校内可见|仅限校内")
 CAS_HOST = "uaaap.swu.edu.cn"
-DATE = re.compile(r"(?<!\d)(\d{4})[-./](\d{1,2})[-./](\d{1,2})(?!\d)")
-SPLIT_DATE = re.compile(r"(?<!\d)(?:(\d{2})\s+(\d{4})[-./](\d{2})|(\d{4})[-./](\d{2})\s+(\d{2}))(?!\d)")
-DETAIL_DATE = re.compile(r"发布时间\s*[:：]\s*(\d{4})[-年](\d{1,2})[-月](\d{1,2})")
+DATE = re.compile(r"(?<!\d)(\d{4})[-./年](\d{1,2})[-./月](\d{1,2})(?!\d)")
+MONTH_DAY_YEAR = re.compile(r"(\d{1,2})[-./](\d{1,2})(?:\s+|\s*/\s*)(\d{4})")
+SPLIT_DATE = re.compile(r"(?<!\d)(?:(\d{2})(?:\s+|\s*[./]\s+)(\d{4})[-./](\d{2})|(\d{4})[-./](\d{2})\s+(\d{2}))(?!\d)")
+DETAIL_DATE = re.compile(r"(?:发布时间|发布日期|发表时间|发布于)\s*[:：]?\s*" + DATE.pattern)
+LIST_DATE_SELECTOR = (
+    "time, .article-list-date, .list-time, .con_liebiao_cen_lb_cee_date, "
+    ".con_bmgk_nero_lb_date, .jxzx_l, .date, .time, .timeer"
+)
+HEADER_DATE = re.compile(r"(?:^|\s)(?:日期|时间)\s*[:：]\s*" + DATE.pattern + r"日?(?=\s*(?:作者|编辑|点击|浏览|来源|$))")
 SUBSECTION = re.compile(r"通知公告|公告通知|本科教学|学术动态|学科竞赛|创新创业|双创动态|竞赛通知")
 TITLE_SELECTORS = (".jxzx_r h2", ".p1", ".title", "h3", ".h4", ".no-wrap", "h4", "h2", "p")
 DETAIL_TITLE_SELECTORS = (
@@ -147,14 +154,23 @@ def public_campus_url(url, fallback=None):
     return urlunsplit(parts._replace(query="", fragment=""))
 
 
+def _publication_date(value):
+    # Keep undated notices, but never sort an event in the future as a publication.
+    return value if value and value[:10] <= datetime.now(SHANGHAI).date().isoformat() else None
+
+
 def _iso_date(year, month, day):
     try:
-        return date(int(year), int(month), int(day)).isoformat()
+        return _publication_date(date(int(year), int(month), int(day)).isoformat())
     except ValueError:
         return None
 
 
 def parse_list_date(text):
+    match = MONTH_DAY_YEAR.fullmatch(text)
+    if match:
+        month, day, year = match.groups()
+        return _iso_date(year, month, day)
     match = DATE.search(text)
     if match:
         return _iso_date(*match.groups())
@@ -319,6 +335,28 @@ def _in_nav_chrome(link) -> bool:
     return False
 
 
+def _list_published_at(node, link, selector):
+    # A shared wrapper may contain several unrelated articles and their dates.
+    if not selector:
+        node = link.find_parent(["li", "tr"]) or node
+        if any(other["href"] != link["href"] for other in node.find_all("a", href=True)):
+            node = link
+    date_node = node.select_one(selector or LIST_DATE_SELECTOR)
+    if date_node:
+        return parse_list_date(date_node.get("datetime") or date_node.get_text(" ", strip=True))
+    # Some VSB rows have only an unlabelled date next to the link. Never
+    # search the combined title and preview for an arbitrary event date.
+    candidates = node.find_all(string=True, recursive=False) + node.find_all(["div", "span", "p", "b", "em", "i"])
+    for part in candidates:
+        text = part.get_text(" ", strip=True)
+        if (NOISE_YEAR_MONTH_DAY.fullmatch(text) or SPLIT_DATE.fullmatch(text)
+                or MONTH_DAY_YEAR.fullmatch(text)):
+            published = parse_list_date(text)
+            if published:
+                return published
+    return None
+
+
 def _list_item(node, base_url, selectors, link=None):
     selector = selectors.get("link") or selectors.get("title")
     if link is None:
@@ -343,11 +381,7 @@ def _list_item(node, base_url, selectors, link=None):
     title = _title(node, link, selectors.get("title"))
     if not title:
         return None
-    date_selector = selectors.get("date")
-    date_node = node.select_one(date_selector) if date_selector else node.select_one(
-        "time, .article-list-date, .list-time, .con_liebiao_cen_lb_cee_date, .jxzx_l"
-    )
-    published_at = parse_list_date((date_node or node).get_text(" ", strip=True))
+    published_at = _list_published_at(node, link, selectors.get("date"))
     if not published_at and title.strip() in STATIC_NAV_TITLES:
         return None
     return {"url": url, "title": title, "published_at": published_at}
@@ -392,15 +426,24 @@ def parse_vsb_list(soup, base_url, selectors=None):
 
 def _section_urls(soup, base_url):
     sections = {}
+    more = {}
     for link in soup.find_all("a", href=True):
-        if not SUBSECTION.search(link.get_text(strip=True)):
+        labelled = SUBSECTION.search(link.get_text(strip=True))
+        if not labelled and not link["href"].lower().endswith("tzgg.htm"):
             continue
         url = canonical_url(link["href"], base_url)
         if url and url != base_url and urlsplit(url).hostname == urlsplit(base_url).hostname:
             path = urlsplit(url).path
             if path.lower().endswith(".htm") and not ARTICLE_PATH.search(path):
-                sections.setdefault(url, None)
-    return list(sections)[:3]
+                if labelled:
+                    sections.setdefault(url, None)
+                if path.lower().endswith("/tzgg.htm"):
+                    # Some homepages put the heading outside the image-only "more" link.
+                    more.setdefault(url, None)
+    # Preserve the original three discoveries, then include additional notice
+    # columns (up to seven on one faculty site) without expanding other topics.
+    selected = dict.fromkeys(list(sections)[:3])
+    return list(selected | more)[:8]
 
 
 def _infer_wechat_college(account_name: str | None) -> str | None:
@@ -446,7 +489,7 @@ def _build_feed_record(raw_url, title, published_at, raw_body, feed_url, account
     record = {
         "url": url,
         "title": cleaned_title,
-        "published_at": published_at,
+        "published_at": _publication_date(published_at),
         "body_text": body[:3000],
         "campus_only": campus_url(url) or bool(CAMPUS_TEXT.search(body)),
         "detail_pending": False,
@@ -662,6 +705,29 @@ def _extract_detail_element(soup, body_selector=None):
     return matches[0] if matches else None
 
 
+def extract_detail_published_at(soup, body_selector=None):
+    """Read publication metadata before the article body, excluding quoted notices."""
+    container = soup.select_one('form[name="_newscontent_fromname"]') or soup
+    body = container.select_one(body_selector or DETAIL_BODY_SELECTORS)
+    header = []
+    for element in container.descendants:
+        if element is body:
+            break
+        if type(element) is NavigableString:
+            header.append(element.strip())
+    text = " ".join(header).strip()
+    match = DETAIL_DATE.search(text) or HEADER_DATE.search(text)
+    if match:
+        return _iso_date(*match.groups())
+    date_node = soup.select_one(
+        '.wzxq_title2, time[itemprop="datePublished"], .nr .bt > ul > li:first-child, '
+        '.con_doc_cen_title_info > span:first-of-type, .article-datas'
+    )
+    if date_node and not any(parent is body for parent in date_node.parents):
+        return parse_list_date(date_node.get("datetime") or date_node.get_text(" ", strip=True))
+    return None
+
+
 def _has_chrome_markup(soup) -> bool:
     if soup.find(["header", "nav", "footer"]) is not None:
         return True
@@ -755,6 +821,31 @@ def is_missing_response(response, soup=None, body_selector=None) -> bool:
     ):
         return True
     return False
+
+
+def _career_snapshot(source, known_urls):
+    """Use a recent public listing from a secondary collector during origin outages."""
+    if (source.get("id") != "swu-career" or source.get("url") != "https://swu.cqbys.com/"
+            or campus_source(source) or not os.getenv("DATA_DIR")):
+        return []
+    path = Path(os.environ["DATA_DIR"]) / "career-list.html"
+    try:
+        stat = path.stat()
+        if not 0 <= time.time() - stat.st_mtime <= 3600 or stat.st_size > 1_000_000:
+            return []
+        soup = BeautifulSoup(path.read_bytes(), "html.parser")
+    except OSError:
+        return []
+    records = []
+    for item in parse_vsb_list(soup, source["url"], source["selectors"]):
+        url = item["url"]
+        if (not re.fullmatch(r"https://swu[.]cqbys[.]com/news/view/aid/[0-9]+/tag/[a-z]+", url)
+                or not item["published_at"] or known_urls.get(url)):
+            continue
+        item.update(metadata_only=url in known_urls, body_text="", campus_only=False,
+                    detail_pending=False, missing=False)
+        records.append(item)
+    return records
 
 
 class Fetcher:
@@ -865,7 +956,6 @@ class Fetcher:
                     body_selector = source.get("body_selector")
                     detail = _extract_detail_element(soup, body_selector)
                     detail_text = detail.get_text(" ", strip=True) if detail else ""
-                    text = soup.get_text(" ", strip=True)
                     if is_auth_wall(response, soup=soup, detail_text=detail_text, body_selector=body_selector):
                         item["detail_pending"] = True
                     elif is_missing_response(response, soup=soup, body_selector=body_selector):
@@ -876,14 +966,13 @@ class Fetcher:
                         if rescued:
                             item["title"] = prefer_full_title(item.get("title"), rescued)
                         item["body_text"] = detail_text[:3000]
-                        match = DETAIL_DATE.search(text)
+                        published = extract_detail_published_at(soup, body_selector)
+                        item["published_at"] = published or item["published_at"]
                         if not item["published_at"]:
-                            if match:
-                                item["published_at"] = _iso_date(*match.groups())
-                            else:
-                                date_node = soup.select_one(".wzxq_title2, time[datetime]")
-                                if date_node:
-                                    item["published_at"] = parse_list_date(date_node.get("datetime") or date_node.get_text(" ", strip=True))
+                            # An unlabelled time is weaker than a date from the list.
+                            stamp = soup.select_one("time[datetime]")
+                            if stamp and not any(parent is detail for parent in stamp.parents):
+                                item["published_at"] = parse_list_date(stamp["datetime"])
                 else:
                     item["detail_pending"] = True
             except FetchError:
@@ -947,6 +1036,8 @@ class Fetcher:
             records = {}
             for record in parse_vsb_list(soup, base_url, source.get("selectors")):
                 _merge_list_record(records, record)
+            if source.get("id") == "swu-career" and not records:
+                raise FetchError("就业网公告列表为空")
             errors = []
             if source.get("discover_sections"):
                 for section_url in _section_urls(soup, base_url):
@@ -961,6 +1052,10 @@ class Fetcher:
             return FetchResult(source, list(records.values()), "; ".join(errors) if errors else None)
         except (FetchError, SelectorSyntaxError, ElementTree.ParseError) as exc:
             error = str(exc) if isinstance(exc, FetchError) else type(exc).__name__
+            if isinstance(exc, FetchError):
+                backup = _career_snapshot(source, known_urls)
+                if backup:
+                    return FetchResult(source, backup)
             return FetchResult(source, [], error)
 
     def fetch_all(self, sources, known_urls=None):

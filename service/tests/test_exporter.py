@@ -585,6 +585,17 @@ class ExportTest(unittest.TestCase):
         self.assertIn('修订', row70['title_fingerprint'])
         self.assertEqual('校内截断标题完整版通知', row72['title'])
 
+    def test_refresh_repairs_future_dates_only(self):
+        url = 'https://www.swu.edu.cn/info/1/79.htm'
+        self.storage.record_source(SOURCE, [self.record('公示', url, published_at='2999-03-01')])
+        with self.storage.connect(write=True) as db:
+            db.execute("UPDATE notices SET fetched_at = '2026-01-01T15:06:00+08:00'")
+        for candidate, expected in [('2999-02-01', '2999-03-01'), ('2026-01-02', '2026-01-02'),
+                                    ('2025-12-31', '2026-01-02')]:
+            self.storage.record_source(SOURCE, [dict(url=url, published_at=candidate, metadata_only=True)])
+            with self.storage.connect() as db:
+                self.assertEqual(expected, db.execute("SELECT published_at FROM notices").fetchone()[0])
+
     def test_reclassify_clears_legacy_ai_report_dates(self):
         today = now().date().isoformat()
         self.storage.record_source(SOURCE, [

@@ -211,11 +211,15 @@ class Storage:
                             "WHERE id = ? AND visibility <> 'private_only'",
                             (better_title, title_fingerprint(better_title), key),
                         )
-                    if not existing['published_at'] and record.get('published_at'):
+                    # A list refresh can repair a missing or impossible date. Never
+                    # replace a plausible detail-page date with lower-quality list data.
+                    original = (existing['published_at'] or '')[:10]
+                    candidate = record.get('published_at')
+                    today = stamp[:10]
+                    if candidate and (not original or original > today) and candidate[:10] <= today:
                         db.execute(
-                            "UPDATE notices SET published_at = ? "
-                            "WHERE id = ? AND visibility <> 'private_only' AND coalesce(published_at, '') = ''",
-                            (record['published_at'], key),
+                            "UPDATE notices SET published_at = ? WHERE id = ? AND visibility <> 'private_only'",
+                            (candidate, key),
                         )
                 if 'is_notice' not in record:
                     continue
