@@ -201,6 +201,7 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(descriptions[public['title']], '公开摘要')
         calendar = (self.output / 'ddl.ics').read_bytes()
         self.assertTrue(calendar.startswith(b'BEGIN:VCALENDAR\r\n'))
+        self.assertTrue(calendar.endswith(b'END:VCALENDAR\r\n'))
         self.assertEqual(calendar.count(b'BEGIN:VEVENT\r\n'), 2)
         self.assertIn(b'DTSTART:20990202T090000Z', calendar)
         self.assertIn(b'DTSTART;VALUE=DATE:20990301', calendar)

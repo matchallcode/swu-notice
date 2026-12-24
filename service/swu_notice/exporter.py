@@ -156,6 +156,7 @@ def calendar(notices):
                 'BEGIN:VEVENT', f"UID:{notice['id']}{suffix}@swu-notice", f'DTSTAMP:{stamp}', *entry[1],
                 f'SUMMARY:{summary}', f'CATEGORIES:{category}', f"URL:{notice['url']}", 'END:VEVENT',
             ])
+    lines.append('END:VCALENDAR')
     return ('\r\n'.join(map(fold, lines)) + '\r\n').encode()
 
 

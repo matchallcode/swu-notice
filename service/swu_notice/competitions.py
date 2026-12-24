@@ -841,4 +841,5 @@ def competitions_calendar(payload, *, instant=None):
                 ]
             )
 
+    lines.append("END:VCALENDAR")
     return ("\r\n".join(map(_fold_ical_line, lines)) + "\r\n").encode("utf-8")

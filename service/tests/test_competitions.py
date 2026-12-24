@@ -361,6 +361,7 @@ class CompetitionsCatalogAndAssemblerTests(unittest.TestCase):
 
         ics_bytes = competitions_calendar(payload, instant=fixed_now)
         self.assertTrue(ics_bytes.startswith(b"BEGIN:VCALENDAR\r\n"))
+        self.assertTrue(ics_bytes.endswith(b'END:VCALENDAR\r\n'))
         self.assertIn(b"PRODID:-//MatchAll//SWU Notice Competitions//ZH", ics_bytes)
         self.assertIn(b"UID:comp-both-future-swu-ddl@swu-notice", ics_bytes)
         self.assertIn(b"UID:comp-both-future-reg-ddl@swu-notice", ics_bytes)
