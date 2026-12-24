@@ -2081,8 +2081,8 @@ async function refresh() {
   loading = true;
   retryLoad.hidden = true;
   message.textContent = '正在加载通知…';
-  const [noticeData, sourceData, sampleSources] = await Promise.allSettled([
-    loadRecords('notices'), loadRecords('sources'), requestRecords('/data/sources.sample.json'),
+  const [noticeData, sourceData] = await Promise.allSettled([
+    loadRecords('notices'), loadRecords('sources'),
   ]);
   loading = false;
   if (noticeData.status === 'rejected') {
@@ -2104,11 +2104,6 @@ async function refresh() {
     : [];
 
   const collegeSet = new Set<string>();
-  if (sampleSources.status === 'fulfilled') {
-    for (const item of sampleSources.value.map(parseSource)) {
-      if (item.college) collegeSet.add(item.college);
-    }
-  }
   for (const item of sources) {
     if (item.college && item.college !== cisCollege) collegeSet.add(item.college);
   }
